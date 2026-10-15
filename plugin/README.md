@@ -64,9 +64,12 @@ access) that does two things for Teams drafts.
 
 **Send gate.** A Teams send to anyone but the self chat goes through only when its body
 was approved. There are three ways to approve. The user types an instruction to send
-("send it", "post", "go ahead", "ship it") after the body's self-chat draft was posted;
-the gate counts only prompts the user entered at the terminal or through Remote Control,
-never one a plugin submitted or text read from a tool. The user reacts to the self-chat
+("send it", "post", "go ahead", "ship it", "approve") after the body's self-chat draft was
+posted, or, for a body shown only in the terminal, in the prompt right after it (the next
+prompt the user types without one lapses that approval); the gate counts only prompts the
+user entered at the terminal or through Remote Control, never one a plugin submitted or
+text read from a tool. The self chat is the preferred place to review a draft, not a
+required one. The user reacts to the self-chat
 draft, and the gate reads the reaction back before letting the send through. Or the user
 presses Send in the drafts pane. A draft may open with one label line ("Option A, …", a
 heading, a bold line) and a blank line, and still approves the body below it. Each

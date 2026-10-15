@@ -24,7 +24,7 @@ export const isDraftOf = (draft: string, text: string): boolean => {
 }
 
 /** Whether a prompt tells the session to send. Which draft and where is the model's call; the gate only needs the turn. */
-export const saysSend = (prompt: string): boolean => /\b(send|post|go ahead|ship it)\b/i.test(prompt)
+export const saysSend = (prompt: string): boolean => /\b(send|post|go ahead|ship it|approved?)\b/i.test(prompt)
 
 /** An MCP result as an object: the structured content when the engine hands it over, else the text parsed. */
 export const parsed = (ran: { result?: unknown; text?: string }): Record<string, any> => {

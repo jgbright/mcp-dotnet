@@ -175,10 +175,32 @@ test('a typed send covers one batch the user asked for', async ($, on) => {
   expect(world.sent).toHaveLength(4)
 })
 
-test('a typed send approves nothing the self chat never showed', async ($, on) => {
-  teams(on)
+test('a typed send approves a body shown only in the terminal, once', async ($, on) => {
+  const world = teams(on)
+  await $.prompt.submit(typed('I approve'))
+
+  const ran = await $.tool.call(send('Mike', 'The fix is in Dev.'))
+  expect(ran.deny).toBeUndefined()
+  expect(world.sent.at(-1)).toMatchObject({ chat: 'Mike', body: 'The fix is in Dev.' })
+
+  const again = await $.tool.call(send('Carol', 'The fix is in Dev.'))
+  expect(again.deny ?? again.text ?? '').toContain('Not an approved draft')
+})
+
+test('a typed send stands alongside self-chat drafts it never named', async ($, on) => {
+  const world = teams(on)
   await $.tool.call(send('self', 'The fix is in Dev.'))
   await $.prompt.submit(typed('send it'))
   const ran = await $.tool.call(send('Mike', 'The fix is in Dev, and QA tomorrow.'))
+  expect(ran.deny).toBeUndefined()
+  expect(world.sent).toHaveLength(2)
+})
+
+test('a typed send for a terminal draft lapses at the next prompt', async ($, on) => {
+  const world = teams(on)
+  await $.prompt.submit(typed('send it'))
+  await $.prompt.submit(typed('actually, make it shorter'))
+  const ran = await $.tool.call(send('Mike', 'Shorter.'))
   expect(ran.deny ?? ran.text ?? '').toContain('Not an approved draft')
+  expect(world.sent).toHaveLength(0)
 })

@@ -17,8 +17,12 @@ export type Drafts = {
 
 export type SelfDraft = { id: string; body: string }
 
-/** A send instruction the user typed: the self-chat drafts already posted when they typed it, each one it may approve. */
-export type TypedSend = { seq: number; drafts: string[] }
+/**
+ * A send instruction the user typed: the self-chat drafts already posted when they typed it, each one it may
+ * approve, and which of the user's prompts it was, so it also approves a body shown only in the terminal
+ * until the user types again.
+ */
+export type TypedSend = { seq: number; drafts: string[]; prompt: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -27,6 +31,7 @@ declare module 'claude-code' {
       selfDrafts: SelfDraft[]
       approved: string[]
       typed: TypedSend[]
+      prompts: number
       selfChatId: string | null
     }
   }

@@ -9,6 +9,7 @@ const selfDrafts = atom({ plugin: 'mcp-dotnet', key: 'selfDrafts' } as const, []
 const approved = atom({ plugin: 'mcp-dotnet', key: 'approved' } as const, [] as string[])
 const typed = atom({ plugin: 'mcp-dotnet', key: 'typed' } as const, [] as TypedSend[])
 const selfChatId = atom({ plugin: 'mcp-dotnet', key: 'selfChatId' } as const, null as string | null)
+const prompts = atom({ plugin: 'mcp-dotnet', key: 'prompts' } as const, 0)
 
 const SEND_ONE = `${TEAMS}send_chat_message`
 const SEND_MANY = `${TEAMS}send_chat_messages`
@@ -43,19 +44,22 @@ const hasReaction = (message: Record<string, any>): boolean => {
 }
 
 const NOT_APPROVED =
-  'Not an approved draft. Post it to the self chat; the user then approves it by saying "send it", reacting to it there, or pressing Send in show_drafts.'
+  'Not an approved draft. Show the user the exact body; they approve it by saying "send it" (or "approve") in their next prompt, ' +
+  'by reacting to it in the self chat, or by pressing Send in show_drafts.'
 
 /** Prompts from the person at the keyboard: Enter at the terminal (idle or mid-turn) or Remote Control. Never a plugin's own. */
 const HUMAN = new Set(['composer', 'bridge'])
 
 /**
  * Why the bodies may not go to someone else, or what lets them: each body was pressed in the pane, reacted to
- * in the self chat, or posted there before a send the user typed. Bodies resting on typed sends must all rest
- * on the same one, which is named so it can be used up.
+ * in the self chat, or posted there before a send the user typed. A body never posted to the self chat rests on
+ * a send typed in the user's latest prompt, the one that answered the draft shown in the terminal. Bodies
+ * resting on typed sends must all rest on the same one, which is named so it can be used up.
  */
 const verdict = async ($: EngineInterface, bodies: string[]): Promise<{ deny: string } | { typed?: number }> => {
   const pressed = await read($, approved)
   const posted = await read($, selfDrafts)
+  const latest = await read($, prompts)
   let said = await read($, typed)
   let leans = false
   let chat: Record<string, any>[] | undefined
@@ -68,7 +72,13 @@ const verdict = async ($: EngineInterface, bodies: string[]): Promise<{ deny: st
     if (pressed.includes(text)) continue
 
     const matches = posted.filter(one => isDraftOf(one.body, text))
-    if (matches.length === 0) return { deny: NOT_APPROVED }
+    if (matches.length === 0) {
+      const fresh = said.filter(one => one.prompt === latest)
+      if (fresh.length === 0) return { deny: NOT_APPROVED }
+      said = fresh
+      leans = true
+      continue
+    }
 
     const under = said.filter(one => matches.some(draft => one.drafts.includes(draft.id)))
     if (under.length > 0) {
@@ -77,7 +87,8 @@ const verdict = async ($: EngineInterface, bodies: string[]): Promise<{ deny: st
       continue
     }
 
-    chat ??= parsed(await $.tool.call({ tool: `${TEAMS}read_chat_messages`, chat: 'self', limit: 50 })).messages ?? []
+    // Only ids and reactions are read, and 50 full draft bodies can outgrow what the engine hands back whole.
+    chat ??= parsed(await $.tool.call({ tool: `${TEAMS}read_chat_messages`, chat: 'self', limit: 50, body_limit: 1 })).messages ?? []
     const shown = matches.filter(draft => chat!.some(one => one.id === draft.id))
     if (shown.some(draft => hasReaction(chat!.find(one => one.id === draft.id)!))) continue
 
@@ -115,12 +126,16 @@ const record = async ($: EngineInterface, bodies: string[], ran: { result?: unkn
 
 export const gate = (on: On): void => {
   on('prompt.submit', async ($, e, next) => {
-    if (!HUMAN.has(e.origin.kind) || !saysSend(e.text)) return next(e)
+    if (!HUMAN.has(e.origin.kind)) return next(e)
 
     const posted = (await read($, selfDrafts)).map(one => one.id)
     const ran = await next(e)
-    if (posted.length > 0 && ran.drop === undefined) {
-      await update($, typed, list => [...list, { seq: (list.at(-1)?.seq ?? 0) + 1, drafts: posted }].slice(-10))
+    if (ran.drop !== undefined) return ran
+
+    const prompt = (await read($, prompts)) + 1
+    await update($, prompts, () => prompt)
+    if (saysSend(e.text)) {
+      await update($, typed, list => [...list, { seq: (list.at(-1)?.seq ?? 0) + 1, drafts: posted, prompt }].slice(-10))
     }
 
     return ran
