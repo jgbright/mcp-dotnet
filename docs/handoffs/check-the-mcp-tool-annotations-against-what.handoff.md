@@ -15,8 +15,9 @@ last three mean something only when `readOnly` is false.
 ## Why
 
 The user wants Claude to be able to tell, from the tool list alone, which calls are safe to make freely,
-which are safe to retry, and which need care. Claude Code reads these hints, and so does the plan-mode
-block planned in `block-mcp-write-tools-in-plan-mode.handoff.md`.
+which are safe to retry, and which need care. Claude Code reads these hints. The plan-mode block,
+`deny-mcp-write-tools-in-plan-mode`, waits for this handoff: it needs to know how Claude Code treats
+`readOnlyHint` in plan mode, and which tools are marked read-only but can still write.
 
 Most of this exists already. `docs/tool-contract.md` ("Every tool declares whether it changes anything")
 sets the rule: read tools set `ReadOnly = true`, write tools set `Destructive` and `Idempotent`, only true
@@ -32,7 +33,8 @@ that sets neither. What isn't checked is whether each hint is right. These look 
   `remove=true` deletes the user's reaction.
 - **`update_work_item`** is `Idempotent = false`. Setting the same fields to the same values twice may
   leave the item the same, unless the call also adds a comment or history entry. The code decides.
-- **`send_chat_messages`** (the batch send) isn't in `tool-contract.md`'s table.
+- **`send_chat_messages`** (the batch send) isn't in `tool-contract.md`'s table. Neither are the two
+  react tools.
 - **`show_drafts`**, registered by `plugin/hooks/drafts.tsx` through `$.tool.register`, sets no
   annotations. Pressing Send in its pane posts to Teams, but the call itself only opens the pane.
 
@@ -44,15 +46,15 @@ that sets neither. What isn't checked is whether each hint is right. These look 
 - `docs/tool-contract.md` (the annotation section and its checklist), `docs/azure-devops-server.md`,
   `docs/teams-server.md`, the root `CLAUDE.md` (the `ado_api_request` paragraph)
 - `plugin/hooks/drafts.tsx`, `plugin/types/index.d.ts`: whether `$.tool.register` takes annotations
-- `docs/handoffs/block-mcp-write-tools-in-plan-mode.handoff.md`: the sibling plan
+- `docs/handoffs/deny-mcp-write-tools-in-plan-mode.handoff.md`: the plan-mode hook, which runs after this
 
 ## Constraints
 
-- **The plan-mode handoff overlaps.** Its step 4 also checks annotations and says every write tool gets
-  `destructiveHint: true`. That contradicts `docs/tool-contract.md`, which marks additive writes (sends,
-  creates, comments, pipeline runs) `Destructive = false` on purpose. This handoff settles the hints. If
-  that one is claimed or done first, read what it changed and build on it. Don't redo it or undo it without
-  saying why.
+- **The rule in `docs/tool-contract.md` holds.** `destructiveHint` means the tool may replace or remove
+  something that already exists, as the MCP spec defines it. Additive writes (sends, creates, comments,
+  pipeline runs) stay `Destructive = false`, and are not marked destructive just because they write. The
+  plan-mode hook denies by tool name and never reads hints, so it doesn't need them marked that way.
+- **This handoff owns every tool's hints.** The plan-mode hook changes none of them. It waits for this one.
 - Keep the env-var gates (`ADO_MCP_ALLOW_WRITE`, `ADO_MCP_ALLOW_APPROVE`, `TEAMS_MCP_ALLOW_SEND`) and each
   write tool's `[Description]` naming its gate exactly as they are. The hint is for the client, the
   description for the model, the gate for safety. A hint never replaces a gate.
@@ -77,9 +79,13 @@ that sets neither. What isn't checked is whether each hint is right. These look 
 4. Decide each doubtful case above from the code and the spec, and change the attributes. For
    `ado_api_request` and `download_message_images`, write both options with their effect on Claude Code (from
    step 1) and pick one. If the right answer needs the tool split, leave the hint, say so, and stop there.
-5. Annotate `show_drafts` if `$.tool.register` supports it. If it doesn't, note that in the report.
-6. Update `tool-contract.md`'s table to match every tool, and the server docs and root `CLAUDE.md`
-   wherever they state a hint.
+5. Find out whether `$.tool.register` accepts annotations at all (`plugin/types/index.d.ts`, and the
+   plugin-authoring skill). If it does, annotate `show_drafts`. If it doesn't, say so in the report.
+6. Update `tool-contract.md`'s table to match every tool, including `send_chat_messages` and the react
+   tools, and the server docs and root `CLAUDE.md` wherever they state a hint.
+7. For the plan-mode hook that follows, write in `tool-contract.md`'s annotation section what Claude Code
+   does with a tool that isn't marked read-only while in plan mode, and list each tool that is marked
+   read-only and can still change something (with its gate, if it has one).
 
 ## Verify
 
