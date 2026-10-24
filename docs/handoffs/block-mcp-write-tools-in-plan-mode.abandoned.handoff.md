@@ -1,5 +1,7 @@
 # Block MCP write tools in plan mode
 
+Replaced by deny-mcp-write-tools-in-plan-mode, which drops the annotation step and waits for check-the-mcp-tool-annotations-against-what.
+
 ## Goal
 
 While a Claude Code session is in plan mode, deny the write tools of this plugin's Teams and Azure DevOps
