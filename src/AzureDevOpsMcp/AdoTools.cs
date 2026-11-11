@@ -35,6 +35,9 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
     /// </summary>
     private const string VariableGroupsApi = "api-version=7.1-preview.2";
 
+    /// <summary>Policy evaluations are preview-only too.</summary>
+    private const string PolicyApi = "api-version=7.1-preview.1";
+
     /// <summary>
     /// Bodies echoed back from a write (an updated description, a created comment) use the same
     /// default cap as get_work_item; the caller wants ids and fields, not prose it just wrote.
@@ -226,18 +229,68 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
             threads,
             moreThreads ? true : null,
             counts.ToDto(),
+            Mapping.PullRequestUrl(client.OrgUrl, pr),
+            pr.AutoCompleteSetBy?.DisplayName ?? pr.AutoCompleteSetBy?.UniqueName,
+            pr.CompletionOptions?.MergeStrategy,
+            pr.CompletionOptions?.DeleteSourceBranch is true ? true : null);
+    }
+
+    [McpServerTool(Name = "get_pull_request_policies", UseStructuredContent = true, ReadOnly = true)]
+    [Description("Read-only. The branch policies evaluated against a pull request — build " +
+                 "validation, required reviewers, comment resolution, linked work items, status " +
+                 "checks — each with its status (queued, running, approved, rejected, broken, " +
+                 "notApplicable), `blocking: true` on those that stop completion, and the " +
+                 "`buildId` a build policy queued, which wait_for_pipeline_run takes. `verdict` " +
+                 "answers over the blocking ones: passed, failed, pending, or none when nothing " +
+                 "has been evaluated (a pull request opened seconds ago, or a branch with no " +
+                 "policies). wait_for_pull_request with until=policies waits for a verdict.")]
+    public Task<PullRequestPoliciesDto> GetPullRequestPolicies(
+        [Description("Pull request id")] int id,
+        CancellationToken ct = default) => Run("get_pull_request_policies", A("id", id), async () =>
+    {
+        var client = await ado.GetClientAsync(ct);
+        var pr = await client.GetAsync<WirePullRequest>($"_apis/git/pullrequests/{id}?{Api}", ct);
+        return await ReadPoliciesAsync(client, pr, ct);
+    });
+
+    /// <summary>
+    /// The policy evaluations of a pull request already read. The endpoint is keyed on an artifact
+    /// id naming the project by GUID, which the pull request carries.
+    /// </summary>
+    private static async Task<PullRequestPoliciesDto> ReadPoliciesAsync(
+        AdoClient client, WirePullRequest pr, CancellationToken ct)
+    {
+        if (pr.Repository?.Project?.Id is not { } projectId)
+        {
+            throw new McpException(
+                $"Pull request {pr.PullRequestId} did not report its project, so its policies cannot be addressed.");
+        }
+        var evaluations = await client.GetAsync<ListResponse<WirePolicyEvaluation>>(
+            $"{Escape(projectId)}/_apis/policy/evaluations?{PolicyApi}" +
+            $"&artifactId={Uri.EscapeDataString(PullRequests.ArtifactId(projectId, pr.PullRequestId))}", ct);
+        var policies = PullRequests.Policies(evaluations.Value ?? []);
+        return new PullRequestPoliciesDto(
+            pr.PullRequestId,
+            pr.Status,
+            PullRequests.Verdict(policies),
+            policies.Count > 0 ? policies : null,
             Mapping.PullRequestUrl(client.OrgUrl, pr));
     }
 
     [McpServerTool(Name = "wait_for_pull_request", UseStructuredContent = true, ReadOnly = true)]
-    [Description("Read-only. Wait for a pull request to reach a terminal state — completed " +
-                 "(merged) or abandoned — then report it exactly as get_pull_request does. Polls " +
-                 "until the pull request leaves `active` and returns as soon as it does. Running " +
-                 "out of `timeout_seconds` is not an error: the pull request is returned as it " +
-                 "stands with `timedOut: true`, so a still-open pull request is distinguishable " +
-                 "from an abandoned one. Returns {pullRequest, waitedSeconds, timedOut?}.")]
+    [Description("Read-only. Wait for a pull request, then report it exactly as get_pull_request " +
+                 "does. until=closed (default) returns once it is completed (merged) or abandoned. " +
+                 "until=policies returns once its blocking policies settle — every one passed, or " +
+                 "one failed — or it closes, whichever is first, and adds `policies` in " +
+                 "get_pull_request_policies' shape; a failed build policy carries the `buildId` to " +
+                 "read with get_pipeline_run. Running out of `timeout_seconds` is not an error: the " +
+                 "pull request is returned as it stands with `timedOut: true`, so a still-open pull " +
+                 "request is distinguishable from an abandoned one. " +
+                 "Returns {pullRequest, waitedSeconds, timedOut?, policies?}.")]
     public Task<PullRequestWaitResult> WaitForPullRequest(
         [Description("Pull request id")] int id,
+        [Description("closed (default): until it completes or is abandoned. policies: until its " +
+                     "blocking policies have all passed or one has failed")] string until = "closed",
         [Description("Give up after this many seconds (default 1800, max 21600)")] int timeout_seconds = 1800,
         [Description("Seconds between checks (default 15, min 5)")] int poll_seconds = 15,
         [Description("Include the review threads once the wait ends (default true)")] bool include_threads = true,
@@ -245,10 +298,11 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
         [Description("Maximum threads to return (default 50)")] int max_threads = 50,
         [Description("Max characters per body; longer bodies get truncated:true (0 = unlimited, default 2000)")] int body_limit = 2000,
         CancellationToken ct = default) => Run("wait_for_pull_request",
-        A("id", id) + A("timeout_seconds", timeout_seconds) + A("poll_seconds", poll_seconds) +
+        A("id", id) + A("until", until) + A("timeout_seconds", timeout_seconds) + A("poll_seconds", poll_seconds) +
         A("include_threads", include_threads) + A("include_system", include_system) +
         A("max_threads", max_threads) + A("body_limit", body_limit), async () =>
     {
+        var forPolicies = WaitsForPolicies(until);
         // Bounded: a caller cannot wait forever or poll hard enough to matter to the service.
         var timeout = TimeSpan.FromSeconds(Math.Clamp(timeout_seconds, 1, 21600));
         var interval = TimeSpan.FromSeconds(Math.Clamp(poll_seconds, 5, 600));
@@ -258,41 +312,54 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
         var polls = 0;
         while (true)
         {
-            // Only the pull request is fetched while waiting; the threads cost an extra request
-            // and are of no interest until it has ended.
+            // Only the pull request (and its policies, when those are the question) is fetched
+            // while waiting; the threads cost an extra request and are of no interest until the end.
             var pr = await client.GetAsync<WirePullRequest>($"_apis/git/pullrequests/{id}?{Api}", ct);
+            var policies = forPolicies ? await ReadPoliciesAsync(client, pr, ct) : null;
             polls++;
-            if (Mapping.IsTerminalPullRequestStatus(pr.Status))
+            var closed = Mapping.IsTerminalPullRequestStatus(pr.Status);
+            if (closed || policies is not null &&
+                PullRequests.Settled(policies.Verdict, pr.CreationDate, DateTimeOffset.UtcNow))
             {
                 log.Line(LogLevel.Debug, Ev.Poll,
-                    "pull request ended" + A("id", id) + A("status", pr.Status) +
-                    A("polls", polls) + A("waitedMs", sw.ElapsedMilliseconds));
+                    (closed ? "pull request ended" : "policies settled") + A("id", id) + A("status", pr.Status) +
+                    A("verdict", policies?.Verdict) + A("polls", polls) + A("waitedMs", sw.ElapsedMilliseconds));
                 return new PullRequestWaitResult(
                     await ReadPullRequestAsync(
                         client, id, include_threads, include_system, max_threads, body_limit, ct),
                     (int)sw.Elapsed.TotalSeconds,
-                    TimedOut: null);
+                    TimedOut: null,
+                    policies);
             }
 
             var left = timeout - sw.Elapsed;
             if (left <= TimeSpan.Zero)
             {
                 log.Line(LogLevel.Information, Ev.Poll,
-                    "gave up waiting" + A("id", id) + A("status", pr.Status) +
+                    "gave up waiting" + A("id", id) + A("status", pr.Status) + A("verdict", policies?.Verdict) +
                     A("polls", polls) + A("waitedMs", sw.ElapsedMilliseconds));
                 return new PullRequestWaitResult(
                     await ReadPullRequestAsync(
                         client, id, include_threads, include_system, max_threads, body_limit, ct),
                     (int)sw.Elapsed.TotalSeconds,
-                    TimedOut: true);
+                    TimedOut: true,
+                    policies);
             }
 
             log.Line(LogLevel.Debug, Ev.Poll,
-                "still active" + A("id", id) + A("status", pr.Status) +
+                "still active" + A("id", id) + A("status", pr.Status) + A("verdict", policies?.Verdict) +
                 A("polls", polls) + A("waitedMs", sw.ElapsedMilliseconds));
             await Task.Delay(interval < left ? interval : left, ct);
         }
     });
+
+    /// <summary>What wait_for_pull_request's `until` asks for. Checked before any request.</summary>
+    internal static bool WaitsForPolicies(string? until) => until?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "closed" => false,
+        "policies" => true,
+        _ => throw new McpException($"`until` takes closed or policies, not '{until}'."),
+    };
 
     [McpServerTool(Name = "list_work_items", UseStructuredContent = true, ReadOnly = true)]
     [Description("Read-only. Query work items. Either pass a full `wiql` query, or leave it out and use the " +
@@ -1002,6 +1069,83 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
                 A("polls", polls) + A("waitedMs", sw.ElapsedMilliseconds));
             await Task.Delay(interval < left ? interval : left, ct);
         }
+    });
+
+    /// <summary>Past this the compiled YAML is cut, since include_yaml asked to read it, not to page it.</summary>
+    private const int PreviewYamlLimit = 100_000;
+
+    [McpServerTool(Name = "preview_pipeline", UseStructuredContent = true, ReadOnly = true)]
+    [Description("Read-only. Compile a YAML pipeline without running it, the way a run would on " +
+                 "`branch`, and summarize each stage: its name, `trigger` (manual when it waits to " +
+                 "be started), `dependsOn` and `condition`. A stage that names no dependsOn depends " +
+                 "on the one before it; that dependency is listed with `dependsOnImplicit: true`. " +
+                 "`yaml_override` compiles other YAML in place of the pipeline's file — inline, or " +
+                 "the path of a local file — which is how to check an edit before pushing it. " +
+                 "include_yaml=true adds the full compiled YAML, which is large. A pipeline that " +
+                 "does not compile fails with Azure DevOps' own message, which names the file, " +
+                 "line and column.")]
+    public Task<PipelinePreviewResult> PreviewPipeline(
+        [Description("Pipeline id (number) or name")] string pipeline,
+        [Description("Project id (GUID) or name; defaults to ADO_MCP_PROJECT")] string? project = null,
+        [Description("Branch whose YAML to compile, e.g. main; omit for the pipeline's default branch")] string? branch = null,
+        [Description("YAML to compile instead of the pipeline's file: the YAML itself, or the path " +
+                     "of a local file holding it")] string? yaml_override = null,
+        [Description("Template parameters, as a JSON object of name to value, e.g. {\"environment\": \"qa\"}")] string? template_parameters = null,
+        [Description("Include the full compiled YAML (default false)")] bool include_yaml = false,
+        CancellationToken ct = default) => Run("preview_pipeline",
+        A("pipeline", pipeline) + A("project", project) + A("branch", branch) +
+        AdoMcpLog.ContentArg("yaml_override", yaml_override) + A("template_parameters", template_parameters) +
+        A("include_yaml", include_yaml), async () =>
+    {
+        // The local inputs are checked before any request: a missing file is the caller's to fix.
+        var body = Stages.PreviewBody(
+            branch, Stages.YamlOverride(yaml_override), Stages.TemplateParameters(template_parameters));
+        var client = await ado.GetClientAsync(ct);
+        var resolvedProject = await ResolveProjectAsync(client, project, ct);
+        var resolvedPipeline = await ResolvePipelineAsync(client, resolvedProject.Id, pipeline, ct);
+        var path = $"{Escape(resolvedProject.Id)}/_apis/pipelines/{Escape(resolvedPipeline.Id)}/preview";
+
+        WirePipelinePreview preview;
+        try
+        {
+            try
+            {
+                preview = await client.PostAsync<WirePipelinePreview>($"{path}?{Api}", body, ct);
+            }
+            catch (AdoApiException e) when (ApiRequest.NeedsPreview(e.Status, e.Message))
+            {
+                preview = await client.PostAsync<WirePipelinePreview>($"{path}?api-version=7.1-preview.1", body, ct);
+            }
+        }
+        catch (AdoApiException e) when (e.Status == 400)
+        {
+            // The service's message is the compile error itself — file, line, column and what is
+            // wrong — so it is kept whole and only framed.
+            throw new AdoApiException(e.Status, $"The pipeline did not compile. {e.Message}", e.TypeKey, e.Path);
+        }
+
+        var yaml = preview.FinalYaml ?? "";
+        List<PreviewStageDto>? stages = null;
+        try
+        {
+            stages = Stages.Summarize(yaml);
+        }
+        catch (YamlDotNet.Core.YamlException e)
+        {
+            // The compile succeeded, so the YAML is the service's; a summary this server cannot
+            // read is not the caller's failure. The YAML itself is still the answer.
+            log.Line(LogLevel.Warning, Ev.ToolFail, "compiled YAML could not be summarized", e);
+            include_yaml = true;
+        }
+        var (text, truncated) = include_yaml ? Text.Truncate(yaml, PreviewYamlLimit) : (null, null);
+        return new PipelinePreviewResult(
+            int.Parse(resolvedPipeline.Id, CultureInfo.InvariantCulture),
+            resolvedPipeline.Name == resolvedPipeline.Id ? null : resolvedPipeline.Name,
+            branch is { Length: > 0 } ? Mapping.ShortBranch(AdoTools.FullBranch(branch)) : null,
+            stages is { Count: > 0 } ? stages : null,
+            yaml.Length == 0 ? 0 : yaml.Split('\n').Length,
+            text is { Length: > 0 } ? text : null,
+            truncated);
     });
 
     [McpServerTool(Name = "get_build_definition", UseStructuredContent = true, ReadOnly = true)]
@@ -2730,35 +2874,7 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
                 string.Join(" ", new[] { error.Message, hint, pointer }.Where(s => s is { Length: > 0 })),
                 error.TypeKey, error.Path);
         }
-        var trimmed = raw.Body.TrimStart();
-        var isJson = trimmed.Length > 0 && trimmed[0] is '{' or '[';
-        if (!isJson)
-        {
-            var (text, truncated) = Text.Truncate(raw.Body, max_chars);
-            return new ApiResponseDto(
-                raw.Status, url, raw.ContentType, null,
-                text is { Length: > 0 } ? text : null, truncated, null, null, pointer);
-        }
-
-        var node = System.Text.Json.Nodes.JsonNode.Parse(raw.Body);
-        // Masking runs before the filter, so a projection cannot reach past it.
-        var masked = ApiRequest.Mask(node);
-        var filtered = filter is { Length: > 0 };
-        var projected = filtered ? ApiRequest.Filter(masked, filter!) : masked;
-        // A filter that matched nothing says so, and says what it was looking at. The projection is
-        // syntactically fine here — the unevaluable ones are refused by ApiRequest.Filter before
-        // this point — so the answer the caller needs is which of the two empties this is.
-        var missed = filtered && projected is null;
-        var shape = missed ? ApiRequest.Describe(masked) : null;
-        var json = projected?.ToJsonString() ?? "null";
-        return json.Length > max_chars
-            ? new ApiResponseDto(
-                raw.Status, url, raw.ContentType, null, Text.Cut(json, max_chars), true,
-                null, null, pointer)
-            : new ApiResponseDto(
-                raw.Status, url, raw.ContentType,
-                JsonSerializer.SerializeToElement(projected), null, null,
-                missed ? false : null, shape, pointer);
+        return ApiRequest.Shape(raw, url, filter, max_chars, pointer);
     });
 
     [McpServerTool(Name = "ado_auth_status", UseStructuredContent = true, ReadOnly = true)]
@@ -3208,6 +3324,220 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
             id, dto.Id, dto.Comments[0], Mapping.PullRequestUrl(client.OrgUrl, pr));
     });
 
+    // Not destructive: it adds a pull request and changes no branch. Not idempotent: a second
+    // call with the same branches is refused by Azure DevOps as a duplicate, not a no-op.
+    [McpServerTool(Name = "create_pull_request", UseStructuredContent = true, Destructive = false, Idempotent = false)]
+    [Description("Write — requires ADO_MCP_ALLOW_WRITE=true in this server's environment. Open a " +
+                 "pull request. Branches may be bare names (main) or full refs (refs/heads/main); " +
+                 "`target_branch` defaults to the repository's default branch. `description_file` " +
+                 "reads the description from a local Markdown file, so a long one needs no JSON " +
+                 "escaping; Azure DevOps caps a description at 4000 characters. `work_items` links " +
+                 "work items, `reviewers` adds optional reviewers, `draft` opens it as a draft. " +
+                 "`auto_complete` sets it to complete itself, as you, once its policies pass, with " +
+                 "`merge_strategy` and `delete_source_branch` deciding how. When `owned_paths_file` " +
+                 "(or ADO_MCP_OWNED_PATHS_FILE) names a file that exists at the target branch's tip, " +
+                 "every changed path must fall under one of its lines — a line ending in / covers a " +
+                 "folder, any other line one file — or nothing is created and the paths outside are " +
+                 "listed. Returns the pull request in get_pull_request's shape, `webUrl` being the " +
+                 "page to hand a person; wait_for_pull_request with until=policies follows its checks.")]
+    public Task<PullRequestDetailDto> CreatePullRequest(
+        [Description("Repository id (GUID) or name")] string repo,
+        [Description("Branch with the changes, e.g. feature/x or refs/heads/feature/x")] string source_branch,
+        [Description("Title")] string title,
+        [Description("Branch to merge into; omit for the repository's default branch")] string? target_branch = null,
+        [Description("Description (Markdown), at most 4000 characters")] string? description = null,
+        [Description("Path of a local Markdown file to use as the description, instead of `description`")] string? description_file = null,
+        [Description("Work item ids to link, comma-separated, e.g. 5201,5202")] string? work_items = null,
+        [Description("Open as a draft (default false)")] bool draft = false,
+        [Description("Complete automatically, as you, once every blocking policy passes (default false)")] bool auto_complete = false,
+        [Description("squash, rebase, rebaseMerge or noFastForward; omit for the branch policy's default")] string? merge_strategy = null,
+        [Description("Delete the source branch when the pull request completes (default false)")] bool delete_source_branch = false,
+        [Description("Optional reviewers, comma-separated: display names, emails or identity GUIDs")] string? reviewers = null,
+        [Description("File in the repository listing the paths a change may touch, checked at the " +
+                     "target branch's tip; defaults to ADO_MCP_OWNED_PATHS_FILE, and \"\" skips the check")] string? owned_paths_file = null,
+        [Description("Project id (GUID) or name; defaults to ADO_MCP_PROJECT")] string? project = null,
+        CancellationToken ct = default) => Run("create_pull_request",
+        A("repo", repo) + A("source_branch", source_branch) + A("target_branch", target_branch) +
+        AdoMcpLog.ContentArg("title", title) + AdoMcpLog.ContentArg("description", description) +
+        A("description_file", description_file) + A("work_items", work_items) + A("draft", draft) +
+        A("auto_complete", auto_complete) + A("merge_strategy", merge_strategy) +
+        A("delete_source_branch", delete_source_branch) + A("reviewers", reviewers) +
+        A("owned_paths_file", owned_paths_file) + A("project", project), async () =>
+    {
+        RequireWriteEnabled();
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            throw new McpException("`title` is required.");
+        }
+        if (string.IsNullOrWhiteSpace(source_branch))
+        {
+            throw new McpException("`source_branch` is required.");
+        }
+        var text = PullRequests.Description(description, description_file);
+        var strategy = PullRequests.MergeStrategy(merge_strategy);
+        List<int> workItems = work_items is { Length: > 0 } ? ParseIds(work_items, "work_items", "work item") : [];
+        var ownedPaths = PullRequests.OwnedPathsFile(owned_paths_file, AdoContext.OwnedPathsFile);
+
+        var client = await ado.GetClientAsync(ct);
+        var resolvedProject = await ResolveProjectAsync(client, project, ct);
+        var resolvedRepo = await ResolveRepoAsync(client, resolvedProject.Id, repo, ct);
+        var source = FullBranch(source_branch.Trim());
+        var target = target_branch is { Length: > 0 }
+            ? FullBranch(target_branch.Trim())
+            : (await client.GetAsync<WireRepo>(
+                  $"{Escape(resolvedProject.Id)}/_apis/git/repositories/{Escape(resolvedRepo.Id)}?{Api}", ct))
+              .DefaultBranch
+              ?? throw new McpException(
+                  $"Repository '{resolvedRepo.Name}' has no default branch, so there is nothing to " +
+                  "target by default. Pass `target_branch`.");
+        if (string.Equals(source, target, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new McpException(
+                $"`source_branch` and `target_branch` are both {Mapping.ShortBranch(source)}; a pull request merges one branch into another.");
+        }
+        List<string> reviewerIds = [];
+        foreach (var reviewer in Split(reviewers))
+        {
+            reviewerIds.Add(await ResolveReviewerAsync(client, reviewer, ct));
+        }
+
+        var repoPath = $"{Escape(resolvedProject.Id)}/_apis/git/repositories/{Escape(resolvedRepo.Id)}";
+        if (ownedPaths is not null)
+        {
+            var outside = await OutsideOwnedPathsAsync(client, repoPath, ownedPaths, source, target, ct);
+            if (outside is { Count: > 0 })
+            {
+                const int shown = 25;
+                throw new McpException(
+                    $"Nothing was created: {outside.Count} changed path(s) fall outside {ownedPaths} as " +
+                    $"it stands on {Mapping.ShortBranch(target)}, and a check enforcing that list would " +
+                    $"fail: {string.Join(", ", outside.Take(shown))}" +
+                    (outside.Count > shown ? $" (+{outside.Count - shown} more)" : "") +
+                    $". Add them to {ownedPaths} on {Mapping.ShortBranch(target)} first, or pass " +
+                    "owned_paths_file=\"\" to create the pull request anyway.");
+            }
+        }
+
+        var created = await client.PostAsync<WirePullRequest>(
+            $"{repoPath}/pullrequests?{Api}",
+            PullRequests.CreateBody(source, target, title.Trim(), text, draft, workItems, reviewerIds),
+            ct);
+        log.Line(LogLevel.Information, Ev.ToolOk,
+            "pull request created" + A("id", created.PullRequestId) + A("repo", resolvedRepo.Name));
+
+        // It exists from here on, so a failure below must say so rather than read as "not created".
+        try
+        {
+            if (PullRequests.CompletionBody(created.CreatedBy?.Id, auto_complete, strategy, delete_source_branch) is { } completion)
+            {
+                await client.PatchJsonAsync<WirePullRequest>(
+                    $"{repoPath}/pullrequests/{created.PullRequestId}?{Api}", completion, ct);
+            }
+            List<int>? linked = null;
+            if (workItems.Count > 0)
+            {
+                var refs = await client.GetAsync<ListResponse<WireResourceRef>>(
+                    $"{repoPath}/pullRequests/{created.PullRequestId}/workitems?{Api}", ct);
+                linked = [.. (refs.Value ?? [])
+                    .Select(r => int.TryParse(r.Id, CultureInfo.InvariantCulture, out var n) ? n : 0)
+                    .Where(n => n > 0)];
+            }
+            var result = await ReadPullRequestAsync(
+                client, created.PullRequestId, include_threads: false, include_system: false,
+                max_threads: 1, body_limit: WriteEchoBodyLimit, ct);
+            return result with { WorkItems = linked is { Count: > 0 } ? linked : null };
+        }
+        catch (AdoApiException e)
+        {
+            throw new AdoApiException(e.Status,
+                $"Pull request {created.PullRequestId} was created " +
+                $"({Mapping.PullRequestUrl(client.OrgUrl, created) ?? "no web url reported"}), but " +
+                $"finishing it failed: {e.Message} Do not create it again; read it with get_pull_request.",
+                e.TypeKey, e.Path);
+        }
+    });
+
+    /// <summary>
+    /// The changed paths of <paramref name="source"/> against <paramref name="target"/> that fall
+    /// outside the owned-paths file as it stands at the target's tip, read from there and never
+    /// from the change, so a change cannot grant itself a path. Null when the repository has no
+    /// such file at that branch, which is the case of a repository that keeps no list.
+    /// </summary>
+    private async Task<List<string>?> OutsideOwnedPathsAsync(
+        AdoClient client, string repoPath, string file, string source, string target, CancellationToken ct)
+    {
+        var targetName = Uri.EscapeDataString(Mapping.ShortBranch(target)!);
+        var sourceName = Uri.EscapeDataString(Mapping.ShortBranch(source)!);
+        WireGitItem item;
+        try
+        {
+            item = await client.GetAsync<WireGitItem>(
+                $"{repoPath}/items?{Api}&path={Uri.EscapeDataString("/" + file.TrimStart('/'))}" +
+                $"&versionDescriptor.version={targetName}&versionDescriptor.versionType=branch&includeContent=true", ct);
+        }
+        catch (AdoApiException e) when (e.Status == 404)
+        {
+            log.Line(LogLevel.Information, Ev.ToolStart,
+                "no owned-paths file at the target; not checked" + A("file", file) + A("target", target));
+            return null;
+        }
+        var owned = PullRequests.OwnedEntries(item.Content ?? "");
+
+        // The diff from the merge base, which is what the pull request will show. Paged by $skip;
+        // the cap bounds a branch that rewrote the repository.
+        const int pageSize = 2000;
+        const int cap = 20_000;
+        var changes = new List<WireGitChange>();
+        for (var skip = 0; skip < cap; skip += pageSize)
+        {
+            var page = await client.GetAsync<WireCommitDiffs>(
+                $"{repoPath}/diffs/commits?{Api}&diffCommonCommit=true" +
+                $"&baseVersion={targetName}&baseVersionType=branch" +
+                $"&targetVersion={sourceName}&targetVersionType=branch" +
+                $"&$top={pageSize}&$skip={skip}", ct);
+            var batch = page.Changes ?? [];
+            changes.AddRange(batch);
+            if (page.AllChangesIncluded is not false || batch.Count < pageSize)
+            {
+                break;
+            }
+            if (skip + pageSize >= cap)
+            {
+                log.Line(LogLevel.Warning, Ev.Page,
+                    "owned-paths check hit the change cap; later paths are unchecked" + A("cap", cap));
+            }
+        }
+        log.Line(LogLevel.Debug, Ev.ToolStart,
+            "owned-paths check" + A("entries", owned.Count) + A("changes", changes.Count));
+        return PullRequests.Outside(changes, owned);
+    }
+
+    /// <summary>
+    /// A reviewer as the identity id a pull request takes. A GUID passes through; anything else
+    /// goes through the identity service, where an email that finds exactly one identity is that
+    /// identity and a name follows the usual lenient rule. This feeds a write, so an ambiguous
+    /// name lists the candidates rather than adding the wrong person.
+    /// </summary>
+    private async Task<string> ResolveReviewerAsync(AdoClient client, string input, CancellationToken ct)
+    {
+        if (IsGuid(input))
+        {
+            return input;
+        }
+        var response = await client.GetAsync<ListResponse<WireIdentitySearchResult>>(
+            $"{Writes.VsspsBaseUrl(client.OrgUrl)}/_apis/identities?{IdentityApi}" +
+            $"&searchFilter=General&filterValue={Uri.EscapeDataString(input)}", ct);
+        var candidates = (response.Value ?? [])
+            .Where(i => i.IsActive is not false && i.Id is not null && Writes.IdentityDisplayName(i) is not null)
+            .Select(i => new Named(i.Id!, Writes.IdentityDisplayName(i)!))
+            .ToList();
+        if (input.Contains('@', StringComparison.Ordinal) && candidates is [var only])
+        {
+            return only.Id;
+        }
+        return Resolve(input, _ => false, candidates, "reviewer", log).Id;
+    }
+
     // Queuing a run consumes agents and can deploy things, so it sits behind the same write gate
     // as the work item tools: a "read-only" registration must not start builds. Not destructive
     // (it adds a run, overwrites nothing) and not idempotent (each call queues another).
@@ -3238,6 +3568,78 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
         var build = await client.PostAsync<WireBuild>(
             $"{Escape(resolvedProject.Id)}/_apis/build/builds?{Api}", body, ct);
         return Mapping.Run(build);
+    });
+
+    // Destructive for the reason deploy_release is: a deploy stage replaces what is running where
+    // it deploys. Not idempotent: a retry reruns the stage again.
+    [McpServerTool(Name = "run_stage", UseStructuredContent = true, Destructive = true, Idempotent = false)]
+    [Description("Write — requires ADO_MCP_ALLOW_WRITE=true in this server's environment. Start one " +
+                 "stage of an existing YAML pipeline run: a stage marked `trigger: manual` that is " +
+                 "waiting to be started, or with retry=true, a finished stage run again, all of its " +
+                 "jobs. `stage` is the stage's name as the YAML gives it (Deploy_QA) or its display " +
+                 "name. The stage is read back from the run's timeline afterwards: `state` is where " +
+                 "it is now, `before` where it was, and `unchanged: true` means the timeline had " +
+                 "not moved within a few seconds — look again with get_pipeline_run before taking " +
+                 "it as started. An Environment approval or check holds a started stage in " +
+                 "pending. wait_for_pipeline_run follows the run.")]
+    public Task<StageRunResult> RunStage(
+        [Description("Run id (the same number as the build id)")] int run_id,
+        [Description("Stage name (its identifier, e.g. Deploy_QA) or display name")] string stage,
+        [Description("Rerun a finished stage, all of its jobs, instead of starting a waiting one (default false)")] bool retry = false,
+        [Description("Project id (GUID) or name; defaults to ADO_MCP_PROJECT")] string? project = null,
+        CancellationToken ct = default) => Run("run_stage",
+        A("run_id", run_id) + A("stage", stage) + A("retry", retry) + A("project", project), async () =>
+    {
+        RequireWriteEnabled();
+        if (string.IsNullOrWhiteSpace(stage))
+        {
+            throw new McpException("`stage` is required.");
+        }
+        var client = await ado.GetClientAsync(ct);
+        var resolvedProject = await ResolveProjectAsync(client, project, ct);
+        var runPath = $"{Escape(resolvedProject.Id)}/_apis/build/builds/{run_id}";
+
+        // The timeline names the stages, so a display name resolves and an unknown one fails
+        // listing them, before anything is asked of the service.
+        var before = await client.GetAsync<WireTimeline>($"{runPath}/timeline?{Api}", ct);
+        var (identifier, record) = Stages.Resolve(before.Records ?? [], stage, log);
+
+        await client.SendRawAsync(
+            HttpMethod.Patch, $"{runPath}/stages/{Escape(identifier)}?{Stages.StagesApi}",
+            Stages.Body(retry), "application/json", ct);
+        log.Line(LogLevel.Information, Ev.ToolOk,
+            (retry ? "stage retry requested" : "stage run requested") + A("run_id", run_id) +
+            A("stage", identifier) + A("before", Stages.Describe(record)));
+
+        // The PATCH answers before the timeline shows anything, so the stage is read back until it
+        // moves or a few seconds pass. Not a waiter: wait_for_pipeline_run is that.
+        WireTimelineRecord? after = null;
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            if (attempt > 0)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            }
+            var timeline = await client.GetAsync<WireTimeline>($"{runPath}/timeline?{Api}", ct);
+            after = (timeline.Records ?? []).FirstOrDefault(r =>
+                string.Equals(r.Type, "Stage", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(r.Identifier, identifier, StringComparison.OrdinalIgnoreCase));
+            if (Stages.Moved(record, after))
+            {
+                break;
+            }
+        }
+        var moved = Stages.Moved(record, after);
+        return new StageRunResult(
+            run_id,
+            identifier,
+            after?.Name is { } name && !string.Equals(name, identifier, StringComparison.Ordinal) ? name : null,
+            after?.State,
+            after?.Result,
+            after?.Attempt is > 1 ? after.Attempt : null,
+            Stages.Describe(record),
+            moved ? null : true,
+            Mapping.RunUrl(client.OrgUrl, resolvedProject.Name, run_id));
     });
 
     // Destructive because it replaces what is running in that environment, and the annotation is
@@ -3519,6 +3921,18 @@ public sealed class AdoTools(AdoContext ado, ILogger<AdoTools> log)
         PullRequestCommentResult c =>
             A("pullRequest", c.PullRequestId) + A("thread", c.ThreadId) +
             AdoMcpLog.ContentArg("comment", c.Comment.Body),
+        PullRequestPoliciesDto p =>
+            A("pullRequest", p.PullRequestId) + A("verdict", p.Verdict) + A("policies", p.Policies?.Count ?? 0),
+        PullRequestWaitResult w =>
+            A("pullRequest", w.PullRequest.Id) + A("status", w.PullRequest.Status) +
+            A("verdict", w.Policies?.Verdict) + A("waitedSeconds", w.WaitedSeconds) +
+            (w.TimedOut is true ? A("timedOut", true) : ""),
+        StageRunResult s =>
+            A("run", s.RunId) + A("stage", s.Stage) + A("before", s.Before) + A("state", s.State) +
+            A("result", s.Result) + (s.Unchanged is true ? A("unchanged", true) : ""),
+        PipelinePreviewResult p =>
+            A("pipeline", p.PipelineId) + A("stages", p.Stages?.Count ?? 0) + A("yamlLines", p.YamlLines) +
+            (p.Truncated is true ? A("truncated", true) : ""),
         ReleaseDefinitionDetailDto d =>
             A("definition", d.Id) + A("name", d.Name) +
             A("variables", d.Variables?.Count ?? 0) +

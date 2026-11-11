@@ -71,6 +71,14 @@ public sealed class AdoContext(ILogger<AdoContext> log)
     public static string? DefaultProject =>
         Environment.GetEnvironmentVariable("ADO_MCP_PROJECT") is { Length: > 0 } p ? p : null;
 
+    /// <summary>
+    /// ADO_MCP_OWNED_PATHS_FILE: the file <c>create_pull_request</c> checks a change against when
+    /// its `owned_paths_file` argument is omitted. Which repositories keep such a list, and under
+    /// what name, is a convention of the organization, so it is configuration rather than a default.
+    /// </summary>
+    public static string? OwnedPathsFile =>
+        Environment.GetEnvironmentVariable("ADO_MCP_OWNED_PATHS_FILE") is { Length: > 0 } f ? f : null;
+
     /// <summary>Organization URL without its trailing slash, e.g. https://dev.azure.com/contoso.</summary>
     public static string RequireOrgUrl()
     {

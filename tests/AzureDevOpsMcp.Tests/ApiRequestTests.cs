@@ -436,6 +436,19 @@ public class ApiRequestTests
     {
         Assert.Null(ApiRequest.Pointer("Project/_apis/wit/workitems/7938", null));
         Assert.Null(ApiRequest.Pointer("_apis/distributedtask/pools", "value[].name"));
+        Assert.Null(ApiRequest.Pointer("Project/_apis/build/builds/7/timeline", null));
+        Assert.Null(ApiRequest.Pointer("Project/_apis/git/repositories/app/pullrequests/53/threads", null));
+    }
+
+    [Theory]
+    [InlineData("Project/_apis/build/builds/7/stages/Deploy_QA", "run_stage")]
+    [InlineData("Project/_apis/pipelines/147/preview", "preview_pipeline")]
+    [InlineData("Project/_apis/policy/evaluations", "get_pull_request_policies")]
+    [InlineData("Project/_apis/git/repositories/app/pullrequests", "create_pull_request")]
+    public void A_raw_call_a_typed_tool_now_covers_names_the_tool(string path, string tool)
+    {
+        // Each of these was reached for by hand in a real session, which is why the tools exist.
+        Assert.Contains(tool, ApiRequest.Pointer(path, null)!);
     }
 
     [Fact]
@@ -487,5 +500,85 @@ public class ApiRequestTests
 
         var e = Assert.Throws<McpException>(() => ApiRequest.ContentType(null, "not a media type"));
         Assert.Contains("content_type", e.Message);
+    }
+}
+
+/// <summary>
+/// What ado_api_request hands back, checked against the outputSchema it advertises. A result that
+/// leaves out a field the schema requires is rejected by a validating client, and the call reads
+/// as a failure even though the request did what it was asked.
+/// </summary>
+public class ApiResponseShapeTests
+{
+    private const string Url = "https://dev.azure.com/contoso/Project/_apis/build/builds/7/stages/Deploy_QA?api-version=7.1";
+
+    private static readonly System.Text.Json.JsonSerializerOptions Options =
+        new(ModelContextProtocol.McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        };
+
+    /// <summary>The required properties of the relaxed schema that the serialized result lacks.</summary>
+    private static List<string> MissingRequired(ApiResponseDto result)
+    {
+        var listing = new ModelContextProtocol.Protocol.ListToolsResult
+        {
+            Tools =
+            [
+                new ModelContextProtocol.Protocol.Tool
+                {
+                    Name = "ado_api_request",
+                    OutputSchema = Microsoft.Extensions.AI.AIJsonUtilities.CreateJsonSchema(
+                        typeof(ApiResponseDto), serializerOptions: Options,
+                        inferenceOptions: Microsoft.Extensions.AI.AIJsonSchemaCreateOptions.Default),
+                },
+            ],
+        };
+        var schema = OutputSchemas.Relax(listing).Tools[0].OutputSchema!.Value;
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(result, Options);
+        return schema.TryGetProperty("required", out var required)
+            ? [.. required.EnumerateArray().Select(r => r.GetString()!).Where(r => !payload.TryGetProperty(r, out _))]
+            : [];
+    }
+
+    [Theory]
+    [InlineData(204, "")]
+    [InlineData(200, "")]
+    [InlineData(200, "   ")]
+    public void An_empty_success_reply_is_a_success_with_its_status_and_no_json(int status, string body)
+    {
+        // A PATCH that starts a pipeline stage answers this way, and the stage starts.
+        var result = ApiRequest.Shape(new RawResponse(status, null, body), Url, filter: null, maxChars: 20000, pointer: null);
+
+        Assert.Equal(status, result.Status);
+        Assert.Null(result.Json);
+        Assert.Null(result.Text);
+        Assert.Null(result.Truncated);
+        Assert.Empty(MissingRequired(result));
+    }
+
+    [Fact]
+    public void A_reply_larger_than_max_chars_comes_back_as_truncated_text_in_the_documented_shape()
+    {
+        var body = "{\"finalYaml\":\"" + new string('x', 5000) + "\"}";
+
+        var result = ApiRequest.Shape(new RawResponse(200, "application/json", body), Url, filter: null, maxChars: 500, pointer: null);
+
+        Assert.Null(result.Json);
+        Assert.True(result.Truncated);
+        Assert.Equal(500, result.Text!.Length);
+        Assert.Empty(MissingRequired(result));
+    }
+
+    [Fact]
+    public void A_reply_that_fits_carries_json_and_nothing_else()
+    {
+        var result = ApiRequest.Shape(
+            new RawResponse(200, "application/json", """{"count":1,"value":[{"id":4}]}"""), Url,
+            filter: "value[].id", maxChars: 20000, pointer: null);
+
+        Assert.Equal("[4]", result.Json!.Value.GetRawText());
+        Assert.Null(result.Text);
+        Assert.Empty(MissingRequired(result));
     }
 }

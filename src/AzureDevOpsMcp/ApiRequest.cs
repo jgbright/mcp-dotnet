@@ -439,6 +439,48 @@ internal static class ApiRequest
     }
 
     /// <summary>
+    /// A successful response as the tool returns it. Three shapes, and only <c>status</c> and
+    /// <c>url</c> are in all of them: parsed <c>json</c> when the body is JSON and fits
+    /// <paramref name="maxChars"/>; <c>text</c> with <c>truncated: true</c> when it does not, or
+    /// when the body is not JSON; and neither when there is no body at all, which is how a 204
+    /// answers a write that worked (starting a pipeline stage, for one).
+    /// </summary>
+    internal static ApiResponseDto Shape(
+        RawResponse raw, string url, string? filter, int maxChars, string? pointer)
+    {
+        var trimmed = raw.Body.TrimStart();
+        var isJson = trimmed.Length > 0 && trimmed[0] is '{' or '[';
+        if (!isJson)
+        {
+            var (text, truncated) = Text.Truncate(raw.Body, maxChars);
+            return new ApiResponseDto(
+                raw.Status, url, raw.ContentType, null,
+                string.IsNullOrWhiteSpace(text) ? null : text, truncated,
+                null, null, pointer);
+        }
+
+        var node = JsonNode.Parse(raw.Body);
+        // Masking runs before the filter, so a projection cannot reach past it.
+        var masked = Mask(node);
+        var filtered = filter is { Length: > 0 };
+        var projected = filtered ? Filter(masked, filter!) : masked;
+        // A filter that matched nothing says so, and says what it was looking at. The projection is
+        // syntactically fine here — the unevaluable ones are refused by Filter before this point —
+        // so the answer the caller needs is which of the two empties this is.
+        var missed = filtered && projected is null;
+        var shape = missed ? Describe(masked) : null;
+        var json = projected?.ToJsonString() ?? "null";
+        return json.Length > maxChars
+            ? new ApiResponseDto(
+                raw.Status, url, raw.ContentType, null, Text.Cut(json, maxChars), true,
+                null, null, pointer)
+            : new ApiResponseDto(
+                raw.Status, url, raw.ContentType,
+                JsonSerializer.SerializeToElement(projected), null, null,
+                missed ? false : null, shape, pointer);
+    }
+
+    /// <summary>
     /// A one-line pointer at the typed tool that already answers this path, or null when none does.
     /// The tools that resolve where a release stage deploys are not reached from their own
     /// descriptions, because nothing sends a caller to read them; the escape hatch is the path a
@@ -478,6 +520,29 @@ internal static class ApiRequest
             return "get_build_definition returns a build definition typed: steps with their inputs, " +
                    "TFVC mappings, triggers and variables. search_build_definitions finds which " +
                    "definitions map a path, run a task or set a value, in one call.";
+        }
+        if (normalized.Contains("/_apis/build/builds/", StringComparison.OrdinalIgnoreCase) &&
+            normalized.Contains("/stages/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "run_stage starts a manually triggered stage, or with retry=true reruns one, by " +
+                   "its name or display name, and reads its state back from the timeline.";
+        }
+        if (normalized.Contains("/_apis/pipelines/", StringComparison.OrdinalIgnoreCase) &&
+            normalized.EndsWith("/preview", StringComparison.OrdinalIgnoreCase))
+        {
+            return "preview_pipeline compiles a pipeline on a branch, with an optional YAML override " +
+                   "and template parameters, and summarizes each stage's trigger, dependsOn and condition.";
+        }
+        if (normalized.Contains("/_apis/policy/evaluations", StringComparison.OrdinalIgnoreCase))
+        {
+            return "get_pull_request_policies reads a pull request's policies from its id alone, and " +
+                   "wait_for_pull_request with until=policies waits for the blocking ones to settle.";
+        }
+        if (normalized.Contains("/_apis/git/", StringComparison.OrdinalIgnoreCase) &&
+            normalized.EndsWith("/pullrequests", StringComparison.OrdinalIgnoreCase))
+        {
+            return "create_pull_request opens a pull request with work items, reviewers and " +
+                   "auto-complete, and returns its web link; list_pull_requests lists them.";
         }
         return null;
     }

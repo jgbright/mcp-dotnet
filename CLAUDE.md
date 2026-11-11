@@ -146,9 +146,9 @@ registration (and possibly an organization policy change), then `-- auth` again.
 (`TEAMS_MCP_ALLOW_SEND=true`) — and in that server the gate is checked twice over, at the call and
 at sign-in, because it also decides whether the send scopes are requested at all (see "Teams' scope
 list follows the send gate" in `src/TeamsMcp/CLAUDE.md`; the reaction tools ride those same send
-scopes, so they widen nothing). The Azure DevOps server's six write tools — `update_work_item`,
-`create_work_item`, `add_pull_request_comment`, `run_pipeline`, `deploy_release`,
-`approve_release` — call
+scopes, so they widen nothing). The Azure DevOps server's eight write tools — `update_work_item`,
+`create_work_item`, `add_pull_request_comment`, `create_pull_request`, `run_pipeline`,
+`run_stage`, `deploy_release`, `approve_release` — call
 `AdoTools.RequireWriteEnabled()` (`ADO_MCP_ALLOW_WRITE=true`) before doing anything else, even
 validating arguments. Any new
 mutating tool calls the same helper rather than inventing another policy; `install` never writes

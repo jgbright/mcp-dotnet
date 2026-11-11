@@ -369,10 +369,11 @@ partial class Program
     internal const string ServerInstructions = """
         Reads and writes one Azure DevOps organization, fixed by this server's environment.
 
-        The write tools (create_work_item, update_work_item, add_pull_request_comment, run_pipeline,
-        deploy_release, approve_release) refuse unless ADO_MCP_ALLOW_WRITE=true in this server's
-        environment, and approve_release needs ADO_MCP_ALLOW_APPROVE=true as well. Those refusals are
-        configuration and will not change on retry — report it and stop.
+        The write tools (create_work_item, update_work_item, add_pull_request_comment,
+        create_pull_request, run_pipeline, run_stage, deploy_release, approve_release) refuse unless
+        ADO_MCP_ALLOW_WRITE=true in this server's environment, and approve_release needs
+        ADO_MCP_ALLOW_APPROVE=true as well. Those refusals are configuration and
+        will not change on retry — report it and stop.
 
         Every error a tool call returns carries a req=N and the path of this server's log file. Quote
         both when reporting a failure; they are what makes it diagnosable. A protocol-level refusal —

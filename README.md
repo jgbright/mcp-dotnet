@@ -98,7 +98,7 @@ time until their gate is set.
 | Gate | Enables |
 | --- | --- |
 | `TEAMS_MCP_ALLOW_SEND=true` | `send_channel_message`, `send_chat_message`, `send_chat_messages`, `react_to_channel_message`, `react_to_chat_message` |
-| `ADO_MCP_ALLOW_WRITE=true` | `create_work_item`, `update_work_item`, `add_pull_request_comment`, `run_pipeline`, `deploy_release`, and any method other than GET or HEAD through `ado_api_request` |
+| `ADO_MCP_ALLOW_WRITE=true` | `create_work_item`, `update_work_item`, `add_pull_request_comment`, `create_pull_request`, `run_pipeline`, `run_stage`, `deploy_release`, and any method other than GET or HEAD through `ado_api_request` |
 | `ADO_MCP_ALLOW_APPROVE=true` | `approve_release`, and only alongside `ADO_MCP_ALLOW_WRITE=true` |
 
 Set them the same way as step 2, or in a hand-written config's `env` block.
@@ -280,6 +280,7 @@ clear one emoji on a message and ride the same send scopes.
 | `ADO_MCP_ALLOW_WRITE` | Opt-in gate for the write tools. Anything but `true` refuses writes |
 | `ADO_MCP_ALLOW_APPROVE` | Second opt-in gate, for `approve_release` only. Acting on a release approval needs this *and* `ADO_MCP_ALLOW_WRITE` |
 | `ADO_MCP_DEPLOYMENTS` | Optional. Deployment map path, default `%LOCALAPPDATA%\ado-mcp\deployments.json` |
+| `ADO_MCP_OWNED_PATHS_FILE` | Optional. A file, relative to a repository's root, that `create_pull_request` checks a change against when the repository has one at the target branch. See [Mutations](#mutations) |
 | `ADO_MCP_AUTH` | `devicecode` (default) or `browser`, used only by `-- auth` |
 | `ADO_MCP_LOG_LEVEL` | `Trace`/`Debug`/`Information` (default)/`Warning`/`Error`/`None` |
 | `ADO_MCP_LOG_DIR` | Log directory, default `%LOCALAPPDATA%\ado-mcp\logs` |
@@ -313,7 +314,8 @@ Read:
 | `list_repos` | |
 | `list_pull_requests` | Whole project when `repo` is omitted |
 | `get_pull_request` | Finds the pull request from its id alone, with review threads |
-| `wait_for_pull_request` | Polls until the pull request completes or is abandoned, then reports like `get_pull_request`. A timeout returns it as it stands with `timedOut: true` |
+| `wait_for_pull_request` | Polls until the pull request completes or is abandoned, or with `until=policies` until its blocking policies have all passed or one has failed, then reports like `get_pull_request`. A timeout returns it as it stands with `timedOut: true` |
+| `get_pull_request_policies` | Each branch policy evaluated against a pull request (build validation, reviewers, comments, work items, status checks) with its status, whether it blocks, and the build a build policy queued, plus one verdict over the blocking ones |
 | `list_work_items` | WIQL or filter arguments, see below |
 | `get_work_item` | Description, repro steps and acceptance criteria; relations and discussion on request |
 | `get_work_items` | Several ids in one request, with their bodies, or exactly the fields named in `fields` |
@@ -322,6 +324,7 @@ Read:
 | `list_pipeline_runs` | One pipeline, several at once (`per_pipeline` for the latest N of each), or the runs named in `run_ids` |
 | `get_pipeline_run` | Reports each failed task with its stage, job, errors and log tail, and what the run was built from; `include_steps` lists every step with its duration, `step_log` fetches one step's log and `log_grep` keeps only its matching lines |
 | `wait_for_pipeline_run` | Polls until the run finishes, then reports like `get_pipeline_run`. A timeout returns the run as it stands with `timedOut: true` |
+| `preview_pipeline` | Compiles a YAML pipeline on a branch without running it, optionally with other YAML in place of its file and with template parameters, and summarizes each stage's `trigger`, `dependsOn` and `condition`; the compiled YAML on request. A compile error comes back as Azure DevOps' own message |
 | `get_build_definition` | How a build is configured: TFVC mappings, triggers, variables, and each step with its task and inputs |
 | `search_build_definitions` | Where a path, task, input or variable appears across every build definition, in one request |
 | `list_release_definitions` | Classic release pipelines, with the environments each deploys to |
@@ -340,7 +343,7 @@ Read:
 | `read_tfvc_file` | A TFVC file's text a window of lines at a time, at the latest version, a changeset or a shelveset; a folder lists its children |
 | `get_shelveset` | A shelveset's owner, comment, work items and changed paths |
 | `deployment_status` | Config-driven, see the deployment map section |
-| `ado_api_request` | One REST call this server has no typed tool for, on its own credential and its own organization only. A JSON Patch body is sent as `application/json-patch+json`, which is the only type the work item endpoints take; `content_type` overrides that |
+| `ado_api_request` | One REST call this server has no typed tool for, on its own credential and its own organization only. A JSON Patch body is sent as `application/json-patch+json`, which is the only type the work item endpoints take; `content_type` overrides that. An empty reply (a 204) returns its status and no `json`; one larger than `max_chars` returns truncated `text` |
 | `ado_auth_status` | Which credential is in use, whether it still works, and whether `AZURE_DEVOPS_PAT` does |
 
 `project`, `repo`, `pipeline`, `team`, `definition` and `environment` accept an id or a name,
@@ -394,9 +397,9 @@ status, an area path equal to the project.
 
 ### Mutations
 
-`update_work_item`, `create_work_item`, `add_pull_request_comment`, `run_pipeline` and
-`deploy_release` require `ADO_MCP_ALLOW_WRITE=true`. With the gate unset, each refuses with
-instructions before touching anything.
+`update_work_item`, `create_work_item`, `add_pull_request_comment`, `create_pull_request`,
+`run_pipeline`, `run_stage` and `deploy_release` require `ADO_MCP_ALLOW_WRITE=true`. With the gate
+unset, each refuses with instructions before touching anything.
 
 `approve_release` requires **both** `ADO_MCP_ALLOW_WRITE=true` and `ADO_MCP_ALLOW_APPROVE=true`,
 because the two are not the same permission. Writing says an agent may change what other people see.
@@ -438,9 +441,38 @@ guess. `type` resolves against the project's own work item types.
 `add_pull_request_comment` starts a new thread, or replies on one when you pass a `thread_id` from
 `get_pull_request`.
 
+`create_pull_request` opens a pull request from `source_branch` into `target_branch` (the
+repository's default branch when omitted); either may be a bare name or a full `refs/heads/` ref.
+`description_file` reads the description from a local Markdown file, so a long one never has to be
+JSON-escaped by hand. Azure DevOps caps a description at 4000 characters, and a longer one is
+refused before anything is sent. `work_items` links work items, `reviewers` adds optional reviewers,
+and `draft` opens it as a draft. `auto_complete` sets it to complete itself once its policies pass,
+recorded as set by you, with `merge_strategy` (`squash`, `rebase`, `rebaseMerge` or `noFastForward`)
+and `delete_source_branch` deciding how. It returns the pull request in `get_pull_request`'s shape,
+with `webUrl` the page to hand a person.
+
+Some repositories keep a list of the paths a pull request may touch, enforced by a blocking build
+check. When `owned_paths_file` names that file, or `ADO_MCP_OWNED_PATHS_FILE` does, and it exists at
+the target branch's tip, every changed path must fall under one of its lines: a line ending in `/`
+covers a folder, any other line names one file, `#` starts a comment, and case is ignored. Both sides
+of a rename count. A change with paths outside it is refused, nothing is created, and the paths are
+listed. `owned_paths_file: ""` skips the check. A repository without the file is not checked.
+
+`wait_for_pull_request` with `until=policies` then follows the pull request's checks: it returns
+once every blocking policy has passed or one has failed, with `policies` listing each and the
+`buildId` of any build policy, which `get_pipeline_run` reads.
+
 `run_pipeline` queues a run, optionally on a specific branch, and returns it with the id
 `wait_for_pipeline_run` takes, so a delivery flow chains one call at a time: wait for the PR to
 land, kick CI, watch it, kick the follow-on build.
+
+`run_stage` starts one stage of an existing YAML run: a stage marked `trigger: manual` waiting to be
+started, or with `retry=true`, a finished stage run again with all of its jobs. `stage` is the
+stage's name from the YAML (`Deploy_QA`) or its display name. It reads the stage back from the run's
+timeline afterwards, so the result says where the stage is now and where it was before, and
+`unchanged: true` when it had not moved within a few seconds. `preview_pipeline` is the read-only
+counterpart for checking stage wiring before a run: "Manually triggered stages cannot have
+dependencies" comes back from it as a compile error rather than from a failed run.
 
 `deploy_release` starts deploying one environment of an existing release: the Deploy button, not a
 new release. It does not create releases, so pass the id of one that already exists, from
@@ -451,7 +483,7 @@ pending approval, or more than one; pass `approval_id` to pick. Both return the 
 `get_release`'s shape.
 
 Every write returns the state after the write, so you never need a follow-up read. Deleting things,
-and voting on or completing pull requests, are not offered.
+voting on pull requests, and completing one other than by `auto_complete` are not offered.
 
 ### Deployment map (`deployment_status`)
 

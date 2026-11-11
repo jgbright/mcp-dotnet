@@ -35,7 +35,45 @@ internal sealed record WireReviewer(string? DisplayName, string? UniqueName, int
 internal sealed record WirePullRequest(
     int PullRequestId, string? Title, string? Description, string? Status, WireIdentity? CreatedBy,
     DateTimeOffset? CreationDate, DateTimeOffset? ClosedDate, string? SourceRefName, string? TargetRefName,
-    bool? IsDraft, string? MergeStatus, WireRepo? Repository, List<WireReviewer>? Reviewers);
+    bool? IsDraft, string? MergeStatus, WireRepo? Repository, List<WireReviewer>? Reviewers,
+    // Defaulted so they bind by name without disturbing positional construction elsewhere.
+    WireIdentity? AutoCompleteSetBy = null, WireCompletionOptions? CompletionOptions = null);
+
+/// <summary>How a pull request completes, stored on it whether or not auto-complete is set.</summary>
+internal sealed record WireCompletionOptions(string? MergeStrategy, bool? DeleteSourceBranch);
+
+/// <summary>A git item read with includeContent=true. The content is the file's text.</summary>
+internal sealed record WireGitItem(
+    string? Path, string? Content = null, bool? IsFolder = null, string? GitObjectType = null);
+
+/// <summary>
+/// One changed path between two commits. A rename carries the path it came from in
+/// <c>sourceServerItem</c> (and on some versions <c>originalPath</c>), and both sides count.
+/// </summary>
+internal sealed record WireGitChange(
+    WireGitItem? Item, string? ChangeType, string? SourceServerItem = null, string? OriginalPath = null);
+
+/// <summary><c>allChangesIncluded</c> is false when <c>$top</c> cut the list.</summary>
+internal sealed record WireCommitDiffs(bool? AllChangesIncluded, List<WireGitChange>? Changes);
+
+internal sealed record WireResourceRef(string? Id, string? Url);
+
+/// <summary>
+/// One policy's evaluation against a pull request. <c>context</c> is per policy type: a build
+/// policy carries <c>buildId</c> and <c>isExpired</c> there.
+/// </summary>
+internal sealed record WirePolicyEvaluation(
+    string? EvaluationId, string? Status, WirePolicyConfiguration? Configuration,
+    Dictionary<string, JsonElement>? Context);
+
+internal sealed record WirePolicyConfiguration(
+    int Id, bool? IsBlocking, bool? IsEnabled, WirePolicyType? Type,
+    Dictionary<string, JsonElement>? Settings);
+
+internal sealed record WirePolicyType(string? Id, string? DisplayName);
+
+/// <summary>What the pipelines preview endpoint answers: the YAML after every template expanded.</summary>
+internal sealed record WirePipelinePreview(string? FinalYaml);
 
 internal sealed record WireFilePosition(int? Line, int? Offset);
 
@@ -106,7 +144,10 @@ internal sealed record WireLogRef(int Id, string? Url);
 internal sealed record WireTimelineRecord(
     string? Id, string? ParentId, string? Type, string? Name, string? State, string? Result,
     DateTimeOffset? StartTime, DateTimeOffset? FinishTime, int? ErrorCount, int? WarningCount,
-    List<WireIssue>? Issues, WireLogRef? Log, int? Order);
+    List<WireIssue>? Issues, WireLogRef? Log, int? Order,
+    // A stage's `identifier` is its reference name (Deploy_QA), which the stages endpoint takes;
+    // `name` is its display name. Defaulted so positional construction elsewhere is undisturbed.
+    string? Identifier = null, int? Attempt = null);
 
 internal sealed record WireTimeline(List<WireTimelineRecord>? Records);
 
@@ -423,7 +464,26 @@ public sealed record PullRequestDetailDto(
     // True when max_threads cut the list short.
     bool? MoreThreads,
     SkippedDto? Skipped,
-    string? WebUrl);
+    string? WebUrl,
+    // Who set auto-complete, when it is set, and how the pull request will complete.
+    string? AutoCompleteSetBy = null,
+    string? MergeStrategy = null,
+    bool? DeleteSourceBranch = null,
+    // The work items linked to it, reported by create_pull_request, which links them.
+    List<int>? WorkItems = null);
+
+/// <summary>
+/// One policy evaluated against a pull request. <c>blocking</c> is present only on a policy that
+/// stops completion; <c>buildId</c> is the run a build policy queued, for wait_for_pipeline_run.
+/// </summary>
+public sealed record PolicyDto(string? Name, string? Status, bool? Blocking, int? BuildId, bool? Expired);
+
+/// <summary>
+/// A pull request's policies and one verdict over the blocking ones: <c>passed</c>,
+/// <c>failed</c>, <c>pending</c>, or <c>none</c> when no policy has been evaluated at all.
+/// </summary>
+public sealed record PullRequestPoliciesDto(
+    int PullRequestId, string? Status, string Verdict, List<PolicyDto>? Policies, string? WebUrl);
 
 public sealed record ThreadDto(int Id, string? Status, string? FilePath, int? Line, List<CommentDto> Comments);
 
@@ -562,7 +622,32 @@ public sealed record PipelineRunWaitResult(
 public sealed record PullRequestWaitResult(
     PullRequestDetailDto PullRequest,
     int WaitedSeconds,
-    bool? TimedOut);
+    bool? TimedOut,
+    // Present when the wait was for the policies rather than for the pull request to close.
+    PullRequestPoliciesDto? Policies = null);
+
+/// <summary>
+/// A stage of a run after <c>run_stage</c> asked it to start. <c>before</c> is the state it was in
+/// beforehand; <c>unchanged</c> says the timeline had not moved off it by the time this returned,
+/// so the caller does not take the request for the start.
+/// </summary>
+public sealed record StageRunResult(
+    int RunId, string Stage, string? Name, string? State, string? Result, int? Attempt,
+    string Before, bool? Unchanged, string? WebUrl);
+
+/// <summary>
+/// One stage of a compiled pipeline. <c>dependsOn</c> absent means it depends on nothing;
+/// <c>dependsOnImplicit</c> marks the previous stage filled in because the YAML named none,
+/// which is what Azure DevOps does with a stage that leaves <c>dependsOn</c> out.
+/// </summary>
+public sealed record PreviewStageDto(
+    string Stage, string? DisplayName, string? Trigger, List<string>? DependsOn,
+    bool? DependsOnImplicit, string? Condition);
+
+/// <summary>A pipeline compiled without running it. <c>yaml</c> is present only when asked for.</summary>
+public sealed record PipelinePreviewResult(
+    int PipelineId, string? Pipeline, string? Branch, List<PreviewStageDto>? Stages,
+    int YamlLines, string? Yaml, bool? Truncated);
 
 public sealed record PipelineRunDetailDto(
     int Id,

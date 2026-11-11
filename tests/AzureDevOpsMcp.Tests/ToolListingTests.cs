@@ -112,18 +112,19 @@ public class ToolListingTests
 
     private static readonly HashSet<string> Writes =
     [
-        "create_work_item", "update_work_item", "add_pull_request_comment", "run_pipeline",
-        "deploy_release", "approve_release",
+        "create_work_item", "update_work_item", "add_pull_request_comment", "create_pull_request",
+        "run_pipeline", "run_stage", "deploy_release", "approve_release",
     ];
 
     /// <summary>
     /// The mutations that replace something rather than add to it, which is what an MCP client
-    /// gates a confirmation prompt on. Queueing a run or filing a work item adds; overwriting
-    /// fields or deploying a release replaces. approve_release is here because approving is what
+    /// gates a confirmation prompt on. Queueing a run, filing a work item or opening a pull request
+    /// adds; overwriting fields or deploying replaces. run_stage is here with deploy_release because
+    /// the stage it starts is usually a deployment, and approve_release because approving is what
     /// lets the deployment happen.
     /// </summary>
     private static readonly HashSet<string> Destructive =
-        ["update_work_item", "deploy_release", "approve_release"];
+        ["update_work_item", "run_stage", "deploy_release", "approve_release"];
 
     [Theory]
     [MemberData(nameof(Tools))]

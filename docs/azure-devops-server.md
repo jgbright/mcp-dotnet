@@ -57,6 +57,8 @@ these rejects a bare `7.1`:
 | `SearchApi` | `7.1-preview.1` | The three search endpoints |
 | `IdentityApi` | `7.1-preview.1` | The vssps identity service |
 | `VariableGroupsApi` | `7.1-preview.2` | Variable group names, on the task agent service |
+| `PolicyApi` | `7.1-preview.1` | Policy evaluations of a pull request |
+| `Stages.StagesApi` | `7.1-preview.1` | Starting or retrying one stage of a run |
 
 `selftest` also hits `_apis/connectionData?api-version=7.1-preview`, preview-only for the same
 reason.
@@ -120,7 +122,48 @@ status leaves `active`, then calls the same `ReadPullRequestAsync` as `get_pull_
 and `abandoned` are both terminal and the returned status says which; an unrecognized status is
 terminal too, so a status the service invents does not poll to the timeout.
 
-The waiters and `run_pipeline` are primitives; the server never models a delivery flow.
+`until=policies` waits on the pull request's branch policies instead, and stops early if it closes.
+Each poll then also reads `_apis/policy/evaluations`, keyed on the artifact id
+`vstfs:///CodeReview/CodeReviewId/<projectId>/<prId>`; the project GUID comes off the pull request,
+so neither tool asks for it. `get_pull_request_policies` is the same read on its own.
+`PullRequests.Verdict` answers over the blocking policies: one `rejected` or `broken` is `failed`,
+all `approved` or `notApplicable` is `passed` (including when none blocks), anything still queued or
+running is `pending`. An empty list is `none`, kept apart from `passed` because a pull request opened
+seconds ago has no evaluations yet either. The wait stops on `none` only once the pull request is
+two minutes old (`PullRequests.PolicyGrace`), by which point an empty list means the branch has no
+policies. A build policy that waits to be queued by hand stays `queued`, so a wait on it runs to the
+timeout and says so.
+
+The waiters, `run_pipeline` and `run_stage` are primitives; the server never models a delivery flow.
+
+## Stages and compiling without running
+
+`run_stage` drives one stage of an existing YAML run through
+`PATCH _apis/build/builds/<runId>/stages/<stageRefName>`: `{"state":"run"}` starts a stage that is
+waiting to be started, which is what `trigger: manual` leaves it, and
+`{"state":"retry","forceRetryAllJobs":true}` reruns a finished one. The endpoint wants the stage's
+reference name (its YAML `stage:` value), which the timeline carries as `identifier` beside the
+display name in `name`, so the tool reads the timeline first and accepts either (`Stages.Resolve`),
+listing the stages on a miss. A run whose timeline has no stage records yet passes the name through
+and lets the service judge it.
+
+The PATCH answers before the timeline changes, so a successful reply is not evidence the stage
+started. The tool rereads the timeline up to five times, two seconds apart, until the stage's
+state, result or attempt moves (`Stages.Moved`), and reports `unchanged: true` if it never did. A
+stage held by an Environment approval or check stays `pending` after it has been started; that is
+the service's state, not a failed request.
+
+`preview_pipeline` is `POST _apis/pipelines/<id>/preview` with `previewRun: true`: a compile that
+queues nothing. `branch` sets `resources.repositories.self.refName`, `yaml_override` replaces the
+pipeline's file (inline, or the path of a local file: a value with a line break is YAML, a single
+line is a path when a file is there, and a `.yml`/`.yaml` line naming no file is refused rather than
+compiled), and `template_parameters` is a JSON object. A compile error is a 400 whose message names
+the file, line and column, so it is kept whole and only prefixed. The compiled YAML is read with
+YamlDotNet into one row per stage: `trigger`, `condition` and `dependsOn`, where a stage that names
+no `dependsOn` depends on the stage before it and is reported that way with
+`dependsOnImplicit: true`, and `dependsOn: []` is no dependency. That distinction is the one behind
+"Manually triggered stages cannot have dependencies". The full YAML is returned only with
+`include_yaml`, or when the summary cannot be read.
 
 ## Classic release pipelines
 
@@ -434,26 +477,48 @@ Easy to get wrong:
 
 ## Writes
 
-Six tools behind `ADO_MCP_ALLOW_WRITE=true`: `update_work_item`, `create_work_item`,
-`add_pull_request_comment`, `run_pipeline`, `deploy_release`, `approve_release`. Each calls
+Eight tools behind `ADO_MCP_ALLOW_WRITE=true`: `update_work_item`, `create_work_item`,
+`add_pull_request_comment`, `create_pull_request`, `run_pipeline`, `run_stage`, `deploy_release`,
+`approve_release`. Each calls
 `AdoTools.RequireWriteEnabled()` before anything else, including validating its own arguments, so the
 refusal is the same regardless of what was passed. `approve_release` then calls a second gate,
 `RequireApprovalEnabled()` (`ADO_MCP_ALLOW_APPROVE=true`); see
 [Deploying and approving](#deploying-and-approving) for why it is a separate permission.
 
 Every write returns the post-write state in the read tools' DTO shapes, so no follow-up read is
-needed. Deleting things, voting on or completing pull requests, and creating releases are not
-offered.
+needed. Deleting things, voting on pull requests, completing one other than by auto-complete, and
+creating releases are not offered.
 
 The `destructive` annotation separates writes that replace something from writes that only add.
 `update_work_item` overwrites fields, `deploy_release` replaces what is running in an environment,
-and `approve_release` lets that deployment happen. Filing a work item, commenting and queuing a run
-are additive. An MCP client gates its confirmation prompt on the annotation.
+`run_stage` starts a stage that usually deploys, and `approve_release` lets a deployment happen.
+Filing a work item, commenting, opening a pull request and queuing a run are additive. An MCP client
+gates its confirmation prompt on the annotation.
 
 `run_pipeline` queues a run, optionally on a branch, through the build API, the same API runs are
 read through, so the queued run comes back in `list_pipeline_runs`'s shape carrying the id
 `wait_for_pipeline_run` takes. It sits behind the write gate because queuing consumes agents and
 can deploy things: a read-only registration must not be able to start builds.
+
+`create_pull_request` is a POST to the repository's `pullrequests` with only the keys asked for
+(`PullRequests.CreateBody`); work items go as `workItemRefs` with string ids, reviewers as identity
+ids resolved through the identity service. Auto-complete cannot be part of that request, because
+`autoCompleteSetBy` names the creator, known only from the reply, so it is a PATCH afterwards that
+also carries `completionOptions` (merge strategy, delete source branch); those options are stored
+even without auto-complete and become the Complete button's defaults. Once the POST has succeeded
+the pull request exists, so a failure in the PATCH or the readback says it was created, with its
+link, rather than inviting a second create. The description is checked against the service's
+4000-character cap before anything is sent, and `description_file` reads it from disk so a long
+Markdown body is never JSON-escaped by hand.
+
+The owned-paths check is a mechanism with no organization's convention in it: which file, if any, is
+an argument or `ADO_MCP_OWNED_PATHS_FILE`, and a repository that has no such file at the target's tip
+(a 404 on the items read) is not checked. The file is read from the target branch, never the
+change, so a pull request cannot grant itself a path. The changed paths are
+`diffs/commits?diffCommonCommit=true` from the target to the source, the diff the pull request will
+show, paged 2000 at a time to a 20000 cap. Matching follows the rule such a check enforces: a line
+ending in `/` covers everything under it, any other line one file, case ignored, both sides of a
+rename counted (`PullRequests.Outside`).
 
 ### What the write tools reach is measured against what the read tools report
 
@@ -669,6 +734,13 @@ unused in this process. `ado_api_request` makes it another tool call.
   fetched separately are different lengths whenever a build is still running, and lining them up by
   position pairs the wrong values. Key aliases (`{id: id}`), nesting and a brace list before the last
   step are refused.
+- **A success has three shapes** (`ApiRequest.Shape`), and only `status` and `url` are in all of
+  them: parsed `json` when the body is JSON and fits `max_chars`; `text` with `truncated: true` when
+  it does not, or is not JSON; and neither when there is no body, which is how a 204 answers a write
+  that worked. The output schema requires only those two fields, so every shape validates.
+- **A path a typed tool covers gets a `note` naming it** (`ApiRequest.Pointer`), on success and on
+  failure alike: deployment groups, release targeting, TFVC, build definitions, stages, previews,
+  policy evaluations and pull request creation.
 - **Non-GET requires `ADO_MCP_ALLOW_WRITE=true`**, checked before anything else. The tool is annotated
   `ReadOnly` because it reads under every configuration this server ships with; a client gating
   confirmation on that annotation will not prompt for a write made through it with the gate open,
@@ -702,6 +774,9 @@ considerably more than `Not Found (404)`.
 | deployment groups per project (`list_deployment_groups`) | `limit`, default 100, max 200 | Paged to the limit; one more request per group when machines are included |
 | deployment group reads (`get_release_definition_targets`) | one per distinct group | A group that fails to read is that phase's `error` |
 | `ado_api_request` response | `max_chars`, default 20000, max 200000 | Returned as truncated text instead of json |
+| changed paths checked (`create_pull_request`) | 20000, pages of 2000 | Warning; paths past it are not checked |
+| stage readback (`run_stage`) | 5 reads, 2 s apart | `unchanged: true` |
+| compiled YAML (`preview_pipeline` with `include_yaml`) | 100000 characters | `truncated` |
 | build definitions per project | 1000 | Warning: resolution may be incomplete |
 | environment deployment records | 100 | Reported as "no succeeded deployment in the last 100 records" |
 | TFVC paths searched per deployable | 10 | `hasMore` + Warning |
@@ -719,16 +794,16 @@ considerably more than `Not Found (404)`.
 ## Tool inventory
 
 Read: `list_projects`, `list_repos`, `list_pull_requests`, `get_pull_request`,
-`wait_for_pull_request`, `list_work_items`, `get_work_item`, `get_work_items`,
+`wait_for_pull_request`, `get_pull_request_policies`, `list_work_items`, `get_work_item`, `get_work_items`,
 `get_work_item_history`, `list_pipelines`,
 `list_pipeline_runs`, `get_build_definition`, `search_build_definitions`,
-`get_pipeline_run`, `wait_for_pipeline_run`, `list_release_definitions`, `get_release_definition`,
+`get_pipeline_run`, `wait_for_pipeline_run`, `preview_pipeline`, `list_release_definitions`, `get_release_definition`,
 `get_release_definition_targets`, `list_deployment_groups`, `search_release_definitions`, `list_releases`,
 `get_release`, `wait_for_release`, `get_changesets`, `list_changesets`, `read_tfvc_file`,
 `get_shelveset`, `search_code`, `search_work_items`, `search_wiki`, `deployment_status`,
 `ado_api_request`, `ado_auth_status`.
 
 Write (`ADO_MCP_ALLOW_WRITE=true`): `update_work_item`, `create_work_item`,
-`add_pull_request_comment`, `run_pipeline`, `deploy_release`.
+`add_pull_request_comment`, `create_pull_request`, `run_pipeline`, `run_stage`, `deploy_release`.
 
 Write, and additionally `ADO_MCP_ALLOW_APPROVE=true`: `approve_release`.
