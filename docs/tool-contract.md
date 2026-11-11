@@ -219,9 +219,9 @@ remote organization or tenant.
 | --- | --- |
 | every read tool, waiters included | `ReadOnly = true` |
 | `send_channel_message`, `send_chat_message` | `Destructive = false, Idempotent = false`. A send adds and edits nothing, but sending twice posts twice |
-| `create_work_item`, `add_pull_request_comment`, `run_pipeline` | `Destructive = false, Idempotent = false`, same reasoning |
+| `create_work_item`, `add_pull_request_comment`, `create_pull_request`, `run_pipeline` | `Destructive = false, Idempotent = false`, same reasoning |
 | `update_work_item` | `Destructive = true, Idempotent = false`. It overwrites fields that already had values |
-| `deploy_release`, `approve_release` | `Destructive = true, Idempotent = false`. Deploying replaces what is running in that environment, and approving a pre-deploy gate is what lets it happen |
+| `deploy_release`, `run_stage`, `approve_release` | `Destructive = true, Idempotent = false`. Deploying replaces what is running in that environment, the stage `run_stage` starts is usually a deployment, and approving a pre-deploy gate is what lets one happen |
 
 A tool that sets neither `ReadOnly` nor a mutation hint fails `ToolListingTests`.
 
@@ -244,6 +244,15 @@ Two results keep their text and must continue to:
   `structuredContent` from 2026-07-28 on, and these servers still answer older clients. Wrapping the
   remaining bare-array tools in an envelope DTO would let them join, and would be the reason to do
   it.
+
+The schema has to say what the serializer does, because a client that validates
+`structuredContent` against it rejects a result that disagrees, and with the text copy gone the
+call then reads as a failure. The generator marks every positional record parameter `required`,
+while the serializer omits a null field, so `OutputSchemas.Relax` (run from `ToolListing.Prepare`)
+drops from each `required` list every property whose schema admits null. That includes an
+unconstrained schema, which is what a `JsonElement` gets: it names no type, so it never says
+`null`, yet it is omitted like any other null. `ado_api_request` depends on it: it leaves `json` out
+on an empty 204 reply to a write that worked, and on a reply cut at `max_chars`.
 
 ## `tools/list` is a cacheable result
 

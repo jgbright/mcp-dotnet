@@ -57,6 +57,17 @@ public class OutputSchemaTests
     }
 
     [Fact]
+    public void An_untyped_json_field_is_not_required()
+    {
+        // A JsonElement carries no type, so its schema is unconstrained and never says "null".
+        // ado_api_request leaves `json` out on an empty success reply and on a truncated one, and
+        // a validating client rejected both — a stage that had started reported as a failure.
+        var relaxed = OutputSchemas.Relax(Listing<ApiResponseDto>());
+
+        Assert.Equal(["status", "url"], Required(relaxed.Tools[0]).Order());
+    }
+
+    [Fact]
     public void A_tool_with_no_output_schema_is_left_alone()
     {
         var result = new ListToolsResult { Tools = [new Tool { Name = "a_tool" }] };

@@ -201,13 +201,23 @@ internal static class OutputSchemas
     /// <summary>
     /// Whether a property's schema permits null, which the serializer turns into an absent field.
     /// Covers the two forms the generator emits, <c>"type": "null"</c> and a type union containing
-    /// it, plus a null branch of <c>anyOf</c>/<c>oneOf</c>.
+    /// it, plus a null branch of <c>anyOf</c>/<c>oneOf</c>, and an unconstrained schema — <c>true</c>
+    /// or an object naming no type — which is what a <c>JsonElement</c> gets, since it can hold
+    /// anything, null included.
     /// </summary>
     private static bool AdmitsNull(JsonNode? schema)
     {
+        if (schema is JsonValue boolean && boolean.TryGetValue<bool>(out var any))
+        {
+            return any;
+        }
         if (schema is not JsonObject o)
         {
             return false;
+        }
+        if (Unconstrained(o))
+        {
+            return true;
         }
 
         switch (o["type"])
@@ -230,4 +240,14 @@ internal static class OutputSchemas
         return (o["anyOf"] as JsonArray)?.Any(AdmitsNull) is true
             || (o["oneOf"] as JsonArray)?.Any(AdmitsNull) is true;
     }
+
+    /// <summary>
+    /// A schema that says nothing about what the value is. Annotations such as
+    /// <c>description</c> do not constrain, so only the keywords that do are checked.
+    /// </summary>
+    private static bool Unconstrained(JsonObject o) =>
+        !o.ContainsKey("type") && !o.ContainsKey("$ref") && !o.ContainsKey("enum") &&
+        !o.ContainsKey("const") && !o.ContainsKey("anyOf") && !o.ContainsKey("oneOf") &&
+        !o.ContainsKey("allOf") && !o.ContainsKey("not") && !o.ContainsKey("properties") &&
+        !o.ContainsKey("items");
 }

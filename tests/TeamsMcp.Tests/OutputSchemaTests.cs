@@ -85,4 +85,17 @@ public class OutputSchemaTests
 
         Assert.Empty(Required(prepared.Tools[0], "items"));
     }
+
+    /// <summary>A result carrying arbitrary JSON, the shape whose schema names no type.</summary>
+    public sealed record Untyped(int Id, System.Text.Json.JsonElement? Payload);
+
+    [Fact]
+    public void An_untyped_json_field_is_not_required()
+    {
+        // A JsonElement's schema is unconstrained and never says "null", yet the serializer omits
+        // it when null like any other field.
+        var relaxed = OutputSchemas.Relax(Listing<Untyped>());
+
+        Assert.Equal(["id"], Required(relaxed.Tools[0]));
+    }
 }
